@@ -4,7 +4,8 @@ Test rapide, depuis la racine du projet :
     python src/api_clients.py
 """
 import logging
-from functools import lru_cache
+from collections import Counter
+from math import asin, cos, radians, sin, sqrt
 from statistics import mean
 
 import requests
@@ -61,29 +62,71 @@ def geocoder(adresse: str) -> dict | None:
 
 
 # ---------- 2. Bornes IRVE ----------
-@lru_cache(maxsize=1)
-def _champ_geo() -> str:
-    """Lit dans les métadonnées du jeu de données le nom du champ géographique."""
-    champs = _get_json(URL_IRVE).get("fields", [])
-    for champ in champs:
-        if champ.get("type") == "geo_point_2d":
-            return champ["name"]
-    raise RuntimeError(f"Aucun champ géographique : {[c['name'] for c in champs]}")
+def distance_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Distance à vol d'oiseau (formule de haversine)."""
+    lat1, lon1, lat2, lon2 = map(radians, (lat1, lon1, lat2, lon2))
+    a = (sin((lat2 - lat1) / 2) ** 2
+         + cos(lat1) * cos(lat2) * sin((lon2 - lon1) / 2) ** 2)
+    return 2 * 6371 * asin(sqrt(a))
 
 
 def bornes_autour(lat: float, lon: float, rayon_km: float = 2) -> list[dict]:
-    """Enregistrements IRVE bruts dans le rayon donné (avec pagination)."""
-    filtre = (f"within_distance({_champ_geo()}, "
-              f"GEOM'POINT({lon} {lat})', {rayon_km}km)")
-    bornes, decalage = [], 0
+    """Points de charge dans le rayon donné, sans doublons.
+
+    On filtre sur consolidated_latitude / consolidated_longitude : le champ
+    coordonneesxy contient des coordonnées inversées.
+    """
+    # Rectangle englobant côté API, puis cercle exact en local
+    dlat = rayon_km / 110
+    dlon = rayon_km / (110 * cos(radians(lat)))
+    filtre = (f"consolidated_latitude >= {lat - dlat} "
+              f"AND consolidated_latitude <= {lat + dlat} "
+              f"AND consolidated_longitude >= {lon - dlon} "
+              f"AND consolidated_longitude <= {lon + dlon}")
+    bruts, decalage = [], 0
     while True:
         page = _get_json(f"{URL_IRVE}/records",
-                         {"where": filtre, "limit": 100, "offset": decalage})
-        bornes.extend(page["results"])
+                         {"where": filtre, "limit": 100, "offset": decalage,
+                          "order_by": "id_pdc_itinerance"})
+        bruts.extend(page["results"])
         decalage += 100
         # L'API refuse offset + limit > 10 000
         if decalage >= min(page["total_count"], 10_000):
-            return bornes
+            break
+
+    bornes, vus = [], set()
+    for b in bruts:
+        if distance_km(lat, lon, b["consolidated_latitude"],
+                       b["consolidated_longitude"]) > rayon_km:
+            continue
+        identifiant = b.get("id_pdc_itinerance") or ""
+        if identifiant.startswith("FR"):  # les autres valeurs ne sont pas uniques
+            if identifiant in vus:
+                continue
+            vus.add(identifiant)
+        bornes.append(b)
+    return bornes
+
+
+def resumer_bornes(bornes: list[dict]) -> dict:
+    """Indicateurs d'un site à partir de ses points de charge."""
+    puissances = []
+    for b in bornes:
+        p = b.get("puissance_nominale")
+        if p:
+            puissances.append(p / 1000 if p > 1000 else p)  # saisies en watts
+    gratuites = sum(str(b.get("gratuit")).lower() == "true" for b in bornes)
+    operateurs = Counter(b["nom_operateur"] for b in bornes if b.get("nom_operateur"))
+    total = len(bornes)
+    rapides = sum(p >= 50 for p in puissances)
+    return {
+        "nb_points_charge": total,
+        "nb_rapides": rapides,
+        "part_rapides": round(rapides / total, 2) if total else 0.0,
+        "part_gratuites": round(gratuites / total, 2) if total else 0.0,
+        "puissance_max_kw": max(puissances, default=None),
+        "operateur_dominant": operateurs.most_common(1)[0][0] if operateurs else None,
+    }
 
 
 # ---------- 3. Climat Open-Meteo ----------
@@ -119,7 +162,5 @@ if __name__ == "__main__":
     print("IGN :", site)
     if site:
         bornes = bornes_autour(site["latitude"], site["longitude"])
-        print("IRVE :", len(bornes), "enregistrements")
-        if bornes:
-            print("Champs IRVE :", sorted(bornes[0]))
+        print("IRVE :", resumer_bornes(bornes))
         print("Météo :", normales_saisonnieres(site["latitude"], site["longitude"]))
